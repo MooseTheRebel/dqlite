@@ -28,6 +28,8 @@ TEST_MODULE(gateway);
 struct context {
 	bool invoked;
 	bool resume;  /* True to resume the request when closing */
+	bool closed;  /* True once the gateway close callback has fired */
+	unsigned replies;
 	int status;
 	uint8_t type;
 	uint8_t schema;
@@ -129,6 +131,7 @@ static int integrityCheckCb(void *ctx, int n, char **values, char **names) {
 static void closeCb(struct gateway *g) {
 	struct connection *c = CONTAINER_OF(g, struct connection, gateway);
 	c->context.invoked = true;
+	c->context.closed = true;
 }
 
 static void handleCb(struct handle *req,
@@ -139,6 +142,7 @@ static void handleCb(struct handle *req,
 	struct connection *conn = CONTAINER_OF(req, struct connection, handle);
 	struct context *ctx = &conn->context;
 	ctx->invoked = true;
+	ctx->replies++;
 	ctx->resume = true;
 	ctx->status = status;
 	ctx->type = type;
@@ -3588,6 +3592,281 @@ TEST_CASE(transfer, target, NULL)
 	munit_assert_int(f->cluster.leader_id, !=, 0);
 	/* Make sure the leader changed. */
 	munit_assert_int(f->cluster.leader_id, !=, initial_leader);
+
+	return MUNIT_OK;
+}
+
+/******************************************************************************
+ *
+ * Outstanding requests when the gateway closes or leadership is lost
+ *
+ ******************************************************************************/
+
+struct outstanding_fixture {
+	FIXTURE;
+	struct connection other; /* Second gateway on the same node as gateway 0 */
+};
+
+#define SELECT_CONNECTION(C)        \
+	f->gateway = &(C)->gateway; \
+	f->buf1 = &(C)->buf1;       \
+	f->buf2 = &(C)->buf2;       \
+	f->cursor = &(C)->cursor;   \
+	f->context = &(C)->context; \
+	f->handle = &(C)->handle
+
+/* Close the selected gateway and wait for its close callback. */
+#define CLOSE_GATEWAY                                                \
+	{                                                            \
+		unsigned _j;                                         \
+		f->context->closed = false;                          \
+		gateway__close(f->gateway, closeCb);                 \
+		for (_j = 0; _j < 60 && !f->context->closed; _j++) { \
+			CLUSTER_STEP;                                \
+		}                                                    \
+		munit_assert_true(f->context->closed);               \
+	}
+
+/* Let the other gateway take the write lock and keep its transaction open. */
+#define OTHER_HOLDS_WRITE_LOCK                             \
+	{                                                  \
+		SELECT_CONNECTION(&f->other);              \
+		OPEN;                                      \
+		EXEC_SQL("BEGIN");                         \
+		EXEC_SQL("INSERT INTO test(n) VALUES(1)"); \
+		SELECT(0);                                 \
+	}
+
+/* Submit a write on gateway 0 that has to wait for the write lock. */
+#define QUEUE_WRITE                                               \
+	{                                                         \
+		unsigned _j;                                      \
+		EXEC_SQL_SUBMIT("INSERT INTO test(n) VALUES(2)"); \
+		for (_j = 0; _j < 10; _j++) {                     \
+			CLUSTER_STEP;                             \
+		}                                                 \
+		munit_assert_false(f->context->invoked);          \
+	}
+
+/* What the server does for every connection when the node loses leadership,
+ * see state_cb in server.c. */
+#define NOTIFY_LEADERSHIP_LOST(FIRST, SECOND) \
+	gateway__close_leader(FIRST);         \
+	gateway__close_leader(SECOND)
+
+/* Step until no gateway on node 0 holds a leader anymore. */
+#define WAIT_LEADERS_RELEASED(DB)                                 \
+	{                                                         \
+		unsigned _j;                                      \
+		for (_j = 0; _j < 60 && (DB)->leaders > 0; _j++) { \
+			CLUSTER_STEP;                             \
+		}                                                 \
+		munit_assert_int((DB)->leaders, ==, 0);           \
+	}
+
+#define LARGE_QUERY                                       \
+	"WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL "   \
+	"SELECT n+1 FROM seq WHERE n < 100000) SELECT n FROM seq"
+
+TEST_SUITE(outstanding);
+TEST_SETUP(outstanding)
+{
+	struct outstanding_fixture *f = munit_malloc(sizeof *f);
+	struct connection *o = &f->other;
+	SETUP;
+	f->servers[0].config.busy_timeout = 60000;
+	gateway__init(&o->gateway, CLUSTER_CONFIG(0), CLUSTER_REGISTRY(0),
+		      CLUSTER_RAFT(0));
+	o->handle.data = &o->context;
+	rc = buffer__init(&o->buf1);
+	munit_assert_int(rc, ==, 0);
+	rc = buffer__init(&o->buf2);
+	munit_assert_int(rc, ==, 0);
+	CLUSTER_ELECT(0);
+	OPEN;
+	EXEC_SQL("CREATE TABLE test (n INT)");
+	return f;
+}
+TEST_TEAR_DOWN(outstanding)
+{
+	struct outstanding_fixture *f = data;
+	SELECT_CONNECTION(&f->other);
+	CLOSE_GATEWAY;
+	buffer__close(&f->other.buf1);
+	buffer__close(&f->other.buf2);
+	TEAR_DOWN;
+	free(f);
+}
+
+/* Closing a gateway whose write waits for another gateway's write lock
+ * completes right away, and releases the gateway's leader. */
+TEST_CASE(outstanding, close_while_queued, NULL)
+{
+	struct outstanding_fixture *f = data;
+	struct db *db = f->gateway->leader->db;
+	(void)params;
+
+	OTHER_HOLDS_WRITE_LOCK;
+	QUEUE_WRITE;
+
+	gateway__close(f->gateway, closeCb);
+	munit_assert_true(f->context->closed);
+	munit_assert_ptr_null(f->gateway->leader);
+	munit_assert_int(db->leaders, ==, 1);
+
+	return MUNIT_OK;
+}
+
+/* Closing a gateway while a membership change it submitted is in flight
+ * must release the gateway's open leader. */
+TEST_CASE(outstanding, close_during_add, NULL)
+{
+	struct outstanding_fixture *f = data;
+	struct request_add add = { .id = 4, .address = "4" };
+	struct db *db = f->gateway->leader->db;
+	(void)params;
+
+	ENCODE(&add, add);
+	HANDLE(ADD);
+	CLOSE_GATEWAY;
+
+	munit_assert_ptr_null(f->gateway->leader);
+	munit_assert_int(db->leaders, ==, 0);
+
+	return MUNIT_OK;
+}
+
+/* Closing a gateway while a leadership transfer it submitted is in flight
+ * must release the gateway's open leader. */
+TEST_CASE(outstanding, close_during_transfer, NULL)
+{
+	struct outstanding_fixture *f = data;
+	struct request_transfer transfer = { .id = 0 };
+	struct db *db = f->gateway->leader->db;
+	(void)params;
+
+	ENCODE(&transfer, transfer);
+	HANDLE(TRANSFER);
+	CLOSE_GATEWAY;
+
+	munit_assert_ptr_null(f->gateway->leader);
+	munit_assert_int(db->leaders, ==, 0);
+
+	return MUNIT_OK;
+}
+
+/* Closing a gateway while a query is paused between two batches of rows
+ * must complete without the caller resuming the query: conn_write_cb stops
+ * the connection without calling gateway__resume when a write fails. */
+TEST_CASE(outstanding, close_while_query_paused, NULL)
+{
+	struct outstanding_fixture *f = data;
+	struct db *db = f->gateway->leader->db;
+	(void)params;
+
+	QUERY_SQL_SUBMIT(LARGE_QUERY);
+	WAIT;
+	ASSERT_CALLBACK(0, ROWS);
+	f->context->resume = false;
+
+	CLOSE_GATEWAY;
+	munit_assert_ptr_null(f->gateway->leader);
+	munit_assert_int(db->leaders, ==, 0);
+
+	return MUNIT_OK;
+}
+
+static void leadershipLostWhileQueued(struct outstanding_fixture *f,
+				      bool holder_first)
+{
+	struct db *db = f->gateway->leader->db;
+
+	OTHER_HOLDS_WRITE_LOCK;
+	QUEUE_WRITE;
+
+	CLUSTER_DEPOSE;
+	munit_assert_false(f->context->invoked);
+
+	if (holder_first) {
+		NOTIFY_LEADERSHIP_LOST(&f->other.gateway, f->gateway);
+	} else {
+		NOTIFY_LEADERSHIP_LOST(f->gateway, &f->other.gateway);
+	}
+
+	WAIT;
+	munit_assert_int(f->context->type, ==, DQLITE_RESPONSE_FAILURE);
+	munit_assert_int(f->context->status, !=, 0);
+	WAIT_LEADERS_RELEASED(db);
+	munit_assert_ptr_null(f->gateway->leader);
+	munit_assert_ptr_null(f->other.gateway.leader);
+}
+
+/* The node loses leadership while a write waits for another gateway's write
+ * lock: the waiting write gets a failure reply. */
+TEST_CASE(outstanding, leadership_lost_while_queued, NULL)
+{
+	(void)params;
+	leadershipLostWhileQueued(data, false);
+	return MUNIT_OK;
+}
+
+/* Same as above, but the lock holder is notified first. */
+TEST_CASE(outstanding, leadership_lost_while_queued_holder_first, NULL)
+{
+	(void)params;
+	leadershipLostWhileQueued(data, true);
+	return MUNIT_OK;
+}
+
+/* The node loses leadership while the lock holder's COMMIT is being
+ * replicated and another write waits for the lock: both get a reply. */
+TEST_CASE(outstanding, leadership_lost_during_commit_with_queued_write, NULL)
+{
+	struct outstanding_fixture *f = data;
+	struct db *db = f->gateway->leader->db;
+	(void)params;
+
+	OTHER_HOLDS_WRITE_LOCK;
+	QUEUE_WRITE;
+
+	SELECT_CONNECTION(&f->other);
+	EXEC_SQL_SUBMIT("COMMIT");
+	CLUSTER_DEPOSE;
+	ASSERT_CALLBACK(SQLITE_IOERR_LEADERSHIP_LOST, FAILURE);
+	ASSERT_FAILURE(SQLITE_IOERR_LEADERSHIP_LOST, "leadership lost");
+
+	SELECT(0);
+	NOTIFY_LEADERSHIP_LOST(&f->other.gateway, f->gateway);
+	WAIT;
+	munit_assert_int(f->context->type, ==, DQLITE_RESPONSE_FAILURE);
+	munit_assert_int(f->context->status, !=, 0);
+	WAIT_LEADERS_RELEASED(db);
+
+	return MUNIT_OK;
+}
+
+/* The node loses leadership while a query is paused between two batches of
+ * rows: resuming the query yields a failure reply. */
+TEST_CASE(outstanding, leadership_lost_while_query_paused, NULL)
+{
+	struct outstanding_fixture *f = data;
+	struct db *db = f->gateway->leader->db;
+	bool finished;
+	(void)params;
+
+	QUERY_SQL_SUBMIT(LARGE_QUERY);
+	WAIT;
+	ASSERT_CALLBACK(0, ROWS);
+
+	CLUSTER_DEPOSE;
+	gateway__close_leader(f->gateway);
+
+	gateway__resume(f->gateway, &finished);
+	munit_assert_false(finished);
+	WAIT;
+	ASSERT_CALLBACK(SQLITE_INTERRUPT, FAILURE);
+	WAIT_LEADERS_RELEASED(db);
+	munit_assert_ptr_null(f->gateway->leader);
 
 	return MUNIT_OK;
 }
