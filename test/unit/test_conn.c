@@ -413,3 +413,29 @@ TEST_CASE(query, one, NULL)
 	munit_assert_int(row->values[0].integer, ==, 123);
 	return MUNIT_OK;
 }
+
+/* The client goes away while the server is still sending a large result
+ * set: the connection must still close. */
+TEST_CASE(query, client_gone_mid_result, NULL)
+{
+	struct query_fixture *f = data;
+	unsigned i;
+	int rv;
+	(void)params;
+
+	rv = clientSendQuerySQL(&f->client,
+				"WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL "
+				"SELECT n+1 FROM seq WHERE n < 1000000) "
+				"SELECT n FROM seq",
+				NULL, 0, NULL);
+	munit_assert_int(rv, ==, 0);
+	test_uv_run(&f->loop, 20);
+
+	clientClose(&f->client);
+	for (i = 0; i < 200 && !f->conn_test.closed; i++) {
+		test_uv_run(&f->loop, 1);
+	}
+	munit_assert_true(f->conn_test.closed);
+
+	return MUNIT_OK;
+}
